@@ -341,8 +341,9 @@ def run_pipeline_ui(source: str, language: str, keep_original_nepali: bool = Fal
             status.update(label=f"Done in {t_total:.1f}s", state="complete", expanded=False)
 
         st.write("🎯 Extracting structured action items and decisions with citations...")
-        structured_actions = extract_structured_action_items(transcript, segments=segments)
-        structured_decisions = extract_structured_decisions(transcript, segments=segments)
+        max_dur = max((s.get("end", 0.0) for s in segments), default=0.0) if segments else 0.0
+        structured_actions = extract_structured_action_items(transcript, segments=segments, max_duration=max_dur)
+        structured_decisions = extract_structured_decisions(transcript, segments=segments, max_duration=max_dur)
 
         meta_info = {
             "duration": f"{t_total:.1f}s",
@@ -396,6 +397,7 @@ def process_live_intelligence_ui(
     dropped_chunks_count: int = 0,
     dropped_audio_seconds: float = 0.0,
     original_transcript: str = None,
+    audio_path: str = None,
 ) -> dict:
     """Generate meeting intelligence directly from finalized live transcript segments."""
     if not session_id:
@@ -410,8 +412,9 @@ def process_live_intelligence_ui(
         if st.session_state.get("enable_diarization", True) and segments:
             try:
                 st.write("👥 Identifying speaker turns across audio segments...")
+                diar_input = audio_path if (audio_path and os.path.exists(audio_path)) else audio_source
                 segments = diarize_segments(
-                    audio_source,
+                    diar_input,
                     segments=segments,
                     max_speakers=6,
                 )
@@ -857,6 +860,7 @@ with st.sidebar:
 # --------------------------------------------------------------------------
 if st.session_state.get("trigger_live_intelligence"):
     st.session_state.trigger_live_intelligence = False
+    st.session_state.result = None
     st.session_state.messages = []
     rec = st.session_state.recorder
     live_trans = st.session_state.get("live_transcriber")
@@ -900,6 +904,7 @@ if st.session_state.get("trigger_live_intelligence"):
                 dropped_chunks_count=snap.get("dropped_chunks_count", 0),
                 dropped_audio_seconds=snap.get("dropped_audio_seconds", 0.0),
                 original_transcript=original_for_record,
+                audio_path=st.session_state.get("recorded_audio_path"),
             )
         elif st.session_state.recorded_audio_path and os.path.exists(st.session_state.recorded_audio_path):
             st.session_state.result = run_pipeline_ui(
@@ -926,6 +931,7 @@ if st.session_state.get("trigger_live_intelligence"):
 # Run pipeline
 # --------------------------------------------------------------------------
 if analyze and source is not None:
+    st.session_state.result = None
     st.session_state.messages = []
     is_uploaded_file = (input_mode == "Upload a file")
     temp_dir = None

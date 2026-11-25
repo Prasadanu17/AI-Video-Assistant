@@ -741,7 +741,7 @@ def transcribe_all(
     chunks: list,
     language: str = "auto",
     task: str = None,
-    return_original: bool = True,
+    return_original: bool = False,
     chunk_duration_seconds: float = 180.0,
     progress_callback = None,
     processing_mode: str = None,
@@ -899,4 +899,17 @@ def transcribe_nepali_dual(chunks: list, **kwargs) -> dict:
     Transcribe Nepali audio chunks to both English translation and original Devanagari transcript.
     Returns: dict with {"transcript": <English>, "original_transcript": <Nepali>, "segments": [...]}
     """
-    return transcribe_all(chunks, language="nepali-to-english", return_original=True, **kwargs)
+    # 1. Translate pass to English
+    eng_res = transcribe_all(chunks, language="nepali-to-english", return_original=True, **kwargs)
+    # 2. Transcribe pass to Devanagari original
+    orig_res = transcribe_all(chunks, language="nepali", return_original=False, **kwargs)
+
+    if isinstance(eng_res, dict):
+        eng_res["original_transcript"] = orig_res if isinstance(orig_res, str) else orig_res.get("original_transcript", "")
+        return eng_res
+    return {
+        "transcript": eng_res,
+        "original_transcript": orig_res,
+        "segments": [],
+        "is_translated": True,
+    }

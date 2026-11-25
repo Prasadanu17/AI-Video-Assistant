@@ -115,6 +115,14 @@ class ComprehensiveMeetingReport(BaseModel):
             data["next_meeting_details"] = "; ".join(parts)
         elif isinstance(nm, list):
             data["next_meeting_details"] = "; ".join(str(x) for x in nm)
+        for list_field in ("important_announcements", "pending_tasks", "next_steps"):
+            val = data.get(list_field)
+            if isinstance(val, str):
+                cleaned = val.strip()
+                if not cleaned or cleaned.lower() in ("not mentioned in the meeting", "none", "n/a", "unknown"):
+                    data[list_field] = []
+                else:
+                    data[list_field] = [cleaned]
         super().__init__(**data)
 
 
@@ -172,12 +180,21 @@ def verify_and_align_citation(
     - If a candidate timestamp is beyond max_duration or missing, it searches actual segments for proof.
     - If no segment supports the claim, rejects the hallucinated timestamp and returns ("Not specified", "").
     """
+    # If no segments are available, still enforce max_duration on candidate_timestamp
     if not segments:
+        if candidate_timestamp and candidate_timestamp != "Not specified" and max_duration and max_duration > 0:
+            start_sec, _ = parse_timestamp_range(candidate_timestamp)
+            if start_sec > (max_duration + 2.0):
+                print(f"[!] Grounding rejection: Timestamp '{candidate_timestamp}' exceeds audio duration ({max_duration:.1f}s). Discarding hallucinated timestamp.")
+                return "Not specified", ""
+            return candidate_timestamp, evidence_quote or ""
         return "Not specified", ""
 
-    # Calculate actual meeting audio upper bound from segments
+    # Calculate actual meeting audio upper bound from segments and max_duration
     max_seg_end = max((s.get("end", 0.0) for s in segments), default=0.0)
-    effective_max = max(max_seg_end, max_duration or 0.0)
+    effective_max = max_duration if (max_duration and max_duration > 0) else max_seg_end
+    if effective_max <= 0:
+        effective_max = max_seg_end
 
     clean_quote = (evidence_quote or "").strip().lower()
     clean_claim = (claim_text or "").strip().lower()
@@ -439,26 +456,65 @@ def extract_hierarchical_intelligence(
         print(f"[*] Processing long meeting transcript ({len(annotated_transcript)} chars) via hierarchical chunking...")
         report = _hierarchical_long_meeting_extraction(annotated_transcript, segments, duration_seconds, llm)
 
-    # Post-process: Verify all topics, decisions and action items against actual transcript segments
-    if segments:
-        max_audio_time = max((s.get("end", 0.0) for s in segments), default=duration_seconds)
-        # 1. Clamp and validate topic timestamps
+    # Post-process: Verify all topics, decisions, action items, Q&A, and problems against actual transcript/duration
+    max_seg_end = max((s.get("end", 0.0) for s in segments), default=0.0) if segments else 0.0
+    max_audio_time = duration_seconds if (duration_seconds and duration_seconds > 0) else max_seg_end
+
+    if segments or max_audio_time > 0:
+        # 1. Clamp and validate topic timestamps & nested items
         for top in report.topics_discussed:
             start_s, _ = parse_timestamp_range(top.start_time)
             end_s, _ = parse_timestamp_range(top.end_time)
             if max_audio_time > 0 and start_s > max_audio_time:
+                start_s = 0.0
                 top.start_time = "00:00"
             if max_audio_time > 0 and end_s > max_audio_time:
+                end_s = max_audio_time
                 top.end_time = format_timestamp(max_audio_time)
+            if start_s > end_s:
+                top.start_time = "00:00"
 
-        # 2. Strict citation verification for action items and decisions
+            for item in top.action_items:
+                item.timestamp, item.evidence_quote = verify_and_align_citation(
+                    claim_text=item.task,
+                    evidence_quote=item.evidence_quote,
+                    candidate_timestamp=item.timestamp,
+                    segments=segments,
+                    max_duration=max_audio_time,
+                )
+            for dec in top.decisions:
+                dec.timestamp, dec.evidence_quote = verify_and_align_citation(
+                    claim_text=dec.decision,
+                    evidence_quote=dec.evidence_quote,
+                    candidate_timestamp=dec.timestamp,
+                    segments=segments,
+                    max_duration=max_audio_time,
+                )
+            for qa in top.questions_and_answers:
+                qa.timestamp, _ = verify_and_align_citation(
+                    claim_text=qa.question,
+                    evidence_quote="",
+                    candidate_timestamp=qa.timestamp,
+                    segments=segments,
+                    max_duration=max_audio_time,
+                )
+            for ps in top.problems_and_solutions:
+                ps.timestamp, _ = verify_and_align_citation(
+                    claim_text=ps.problem,
+                    evidence_quote="",
+                    candidate_timestamp=ps.timestamp,
+                    segments=segments,
+                    max_duration=max_audio_time,
+                )
+
+        # 2. Strict citation verification for top-level action items, decisions, Q&A, and problems
         for item in report.action_items:
             item.timestamp, item.evidence_quote = verify_and_align_citation(
                 claim_text=item.task,
                 evidence_quote=item.evidence_quote,
                 candidate_timestamp=item.timestamp,
                 segments=segments,
-                max_duration=duration_seconds,
+                max_duration=max_audio_time,
             )
         for dec in report.key_decisions:
             dec.timestamp, dec.evidence_quote = verify_and_align_citation(
@@ -466,7 +522,23 @@ def extract_hierarchical_intelligence(
                 evidence_quote=dec.evidence_quote,
                 candidate_timestamp=dec.timestamp,
                 segments=segments,
-                max_duration=duration_seconds,
+                max_duration=max_audio_time,
+            )
+        for qa in report.questions_and_answers:
+            qa.timestamp, _ = verify_and_align_citation(
+                claim_text=qa.question,
+                evidence_quote="",
+                candidate_timestamp=qa.timestamp,
+                segments=segments,
+                max_duration=max_audio_time,
+            )
+        for ps in report.problems_and_solutions:
+            ps.timestamp, _ = verify_and_align_citation(
+                claim_text=ps.problem,
+                evidence_quote="",
+                candidate_timestamp=ps.timestamp,
+                segments=segments,
+                max_duration=max_audio_time,
             )
 
     return report
