@@ -16,10 +16,6 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 from pydantic import BaseModel, Field
 
-from langchain_mistralai import ChatMistralAI
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.output_parsers import StrOutputParser
-
 from core.meeting_qa import Citation, format_timestamp, parse_timestamp_range
 
 
@@ -132,6 +128,7 @@ class ComprehensiveMeetingReport(BaseModel):
 
 def get_mistral_llm(temperature: float = 0.2):
     """Retrieve ChatMistralAI instance with exponential backoff configuration."""
+    from langchain_mistralai import ChatMistralAI
     api_key = os.getenv("MISTRAL_API_KEY", "").strip()
     if not api_key:
         raise ValueError("MISTRAL_API_KEY is missing. Please add it to your .env file or environment.")
@@ -145,20 +142,9 @@ def get_mistral_llm(temperature: float = 0.2):
 
 
 def invoke_chain_with_backoff(chain, inputs, max_retries: int = 5, initial_delay: float = 3.0):
-    """Execute runnable chain with exponential backoff on HTTP 429."""
-    delay = initial_delay
-    for attempt in range(max_retries):
-        try:
-            return chain.invoke(inputs)
-        except Exception as e:
-            err_str = str(e)
-            if "429" in err_str or "Rate limit" in err_str or "rate_limited" in err_str:
-                if attempt < max_retries - 1:
-                    print(f"[!] Rate limit (429) encountered. Retrying in {delay:.1f}s (attempt {attempt + 1}/{max_retries})...")
-                    time.sleep(delay)
-                    delay *= 2
-                    continue
-            raise
+    """Execute runnable chain with rate-limit-aware backoff, jitter, and Retry-After handling."""
+    from core.rag_engine import invoke_with_retry
+    return invoke_with_retry(chain, inputs, max_retries=max_retries, initial_delay=initial_delay)
 
 
 # --------------------------------------------------------------------------
@@ -260,6 +246,7 @@ CRITICAL INSTRUCTIONS & ACCURACY RULES:
 5. TOPIC BREAKDOWN: Break down every distinct topic discussed. Provide topic title, detailed description, discussion points, suggestions, questions, problems, solutions, and timestamps.
 6. MINUTES OF MEETING: Formulate formal, publication-ready Minutes of Meeting (MoM) following organizational and academic executive standards.
 7. TRANSLATED/MULTILINGUAL ALIGNMENT: The transcript provided is in English (or aligned English translation of Hindi/Nepali discussions). Preserve all technical terms, names, and metrics faithfully.
+8. SPEAKER CLUSTERS VS ATTENDEES: Generic diarization labels (such as "Speaker 1", "Speaker 2", ..., "Unknown Speaker") are unverified acoustic clusters, NOT confirmed participant identities or attendee counts. Unless participants are explicitly named or introduced in the spoken text, set 'chair_or_facilitator' to "Unknown" and 'attendees_mentioned' to [].
 
 You MUST respond ONLY with valid JSON matching the exact schema below without any markdown fences, explanations, or commentary.
 
@@ -461,18 +448,16 @@ def extract_hierarchical_intelligence(
     max_audio_time = duration_seconds if (duration_seconds and duration_seconds > 0) else max_seg_end
 
     if segments or max_audio_time > 0:
-        # 1. Clamp and validate topic timestamps & nested items
+        # 1. Reject out-of-range topic timestamps (mark as Not specified rather than silently clamping)
         for top in report.topics_discussed:
             start_s, _ = parse_timestamp_range(top.start_time)
             end_s, _ = parse_timestamp_range(top.end_time)
-            if max_audio_time > 0 and start_s > max_audio_time:
-                start_s = 0.0
-                top.start_time = "00:00"
-            if max_audio_time > 0 and end_s > max_audio_time:
-                end_s = max_audio_time
-                top.end_time = format_timestamp(max_audio_time)
-            if start_s > end_s:
-                top.start_time = "00:00"
+            if max_audio_time > 0 and (start_s > (max_audio_time + 2.0) or end_s > (max_audio_time + 2.0)):
+                top.start_time = "Not specified"
+                top.end_time = "Not specified"
+            elif start_s > end_s and top.end_time not in ("Not specified", ""):
+                top.start_time = "Not specified"
+                top.end_time = "Not specified"
 
             for item in top.action_items:
                 item.timestamp, item.evidence_quote = verify_and_align_citation(
@@ -541,6 +526,17 @@ def extract_hierarchical_intelligence(
                 max_duration=max_audio_time,
             )
 
+    # 3. Strip unverified generic speaker cluster labels from attendees/chair
+    _generic_cluster_re = re.compile(r"^(speaker\s*\d+|unknown(\s+speaker)?|n/a|none)$", re.IGNORECASE)
+    if report.minutes_of_meeting:
+        report.minutes_of_meeting.attendees_mentioned = [
+            att for att in report.minutes_of_meeting.attendees_mentioned
+            if att and not _generic_cluster_re.match(att.strip())
+        ]
+        chair = (report.minutes_of_meeting.chair_or_facilitator or "").strip()
+        if not chair or _generic_cluster_re.match(chair):
+            report.minutes_of_meeting.chair_or_facilitator = "Unknown"
+
     return report
 
 
@@ -555,15 +551,11 @@ def _hierarchical_long_meeting_extraction(
     and consolidate into a unified ComprehensiveMeetingReport without losing beginning/middle/end info.
     """
     from langchain_text_splitters import RecursiveCharacterTextSplitter
+    from langchain_core.messages import SystemMessage, HumanMessage
     splitter = RecursiveCharacterTextSplitter(chunk_size=30000, chunk_overlap=2000)
     chunks = splitter.split_text(annotated_transcript)
 
     partial_reports: List[dict] = []
-    chunk_prompt = ChatPromptTemplate.from_messages([
-        ("system", SYSTEM_INTELLIGENCE_PROMPT + "\nNote: This is one chronological section of a long meeting. Extract topics, decisions, actions, and details from this section."),
-        ("human", "Meeting Section Transcript:\n\n{text}\n\nGenerate JSON intelligence for this section."),
-    ])
-    chain = chunk_prompt | llm | StrOutputParser()
 
     for i, ch in enumerate(chunks):
         print(f"[*] Processing long meeting section {i + 1}/{len(chunks)}...")

@@ -203,13 +203,10 @@ class TestGroundingAndTimestampValidation(unittest.TestCase):
             llm=mock_llm,
         )
 
-        # Topic start/end must be clamped within [00:00, 00:30]
+        # Topic start/end with out-of-range times must be marked Not specified (not silently clamped)
         top = report.topics_discussed[0]
-        s_sec, _ = parse_timestamp_range(top.start_time)
-        e_sec, _ = parse_timestamp_range(top.end_time)
-        self.assertLessEqual(s_sec, 30.0)
-        self.assertLessEqual(e_sec, 30.0)
-        self.assertLessEqual(s_sec, e_sec)
+        self.assertEqual(top.start_time, "Not specified")
+        self.assertEqual(top.end_time, "Not specified")
 
         # All unsupported out-of-range timestamps must be rejected ("Not specified")
         self.assertEqual(top.decisions[0].timestamp, "Not specified")
@@ -372,3 +369,122 @@ class TestStreamlitStopAndGenerateWorkflow(unittest.TestCase):
                 self.assertEqual(result["original_transcript"], "हम आज प्रोजेक्ट की समीक्षा करेंगे।")
                 self.assertEqual(result["session_id"], "live_test_stop_gen")
                 mock_rag.assert_called_once()
+
+
+class TestDiarizationWavFormatsAndRateLimiting(unittest.TestCase):
+    """Regression tests for WAV decoding, NaN safety, speaker clustering, and Mistral rate limiting."""
+
+    def test_07_unverified_speaker_clusters_not_promoted_to_attendees_or_chair(self):
+        """Generic Speaker 1..N labels must be stripped from attendees_mentioned and chair_or_facilitator."""
+        segs = [{"start": 0.0, "end": 5.0, "speaker": "Speaker 1", "text": "Let us review the slides."}]
+        payload = {
+            "title": "Slide Review",
+            "meeting_overview": "Brief slide review.",
+            "executive_summary": "Reviewed slides.",
+            "detailed_meeting_summary": "Reviewed slides.",
+            "topics_discussed": [],
+            "key_decisions": [],
+            "action_items": [],
+            "minutes_of_meeting": {
+                "meeting_type": "Review",
+                "chair_or_facilitator": "Speaker 1",
+                "attendees_mentioned": ["Speaker 1", "Speaker 2", "Unknown Speaker", "Dr. Sharma"],
+                "formal_minutes_text": "Reviewed slides.",
+            },
+        }
+        mock_llm = MagicMock()
+        mock_llm.invoke.return_value = AIMessage(content=json.dumps(payload))
+        rep = extract_hierarchical_intelligence("Let us review the slides.", segments=segs, duration_seconds=5.0, llm=mock_llm)
+        self.assertEqual(rep.minutes_of_meeting.chair_or_facilitator, "Unknown")
+        self.assertEqual(rep.minutes_of_meeting.attendees_mentioned, ["Dr. Sharma"])
+
+    def test_08_diarization_wav_formats_and_nan_safety(self):
+        """Verify 16-bit PCM, 24-bit PCM, 32-bit int PCM, 32-bit float WAVs and NaN audio produce no warnings/crashes."""
+        import struct
+        import warnings
+        from core.speaker_diarizer import diarize_segments, extract_acoustic_fingerprint
+
+        # NaN/Inf audio returns None cleanly without RuntimeWarning
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            bad_pcm = np.array([np.nan, np.inf, -np.inf] * 2000, dtype=np.float32)
+            fp = extract_acoustic_fingerprint(bad_pcm, sample_rate=16000)
+            self.assertIsNone(fp)
+            runtime_warns = [x for x in w if issubclass(x.category, RuntimeWarning)]
+            self.assertEqual(len(runtime_warns), 0)
+
+        sr = 16000
+        t = np.linspace(0, 2.0, 2 * sr, endpoint=False)
+        tone = (0.4 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+        segs = [{"start": 0.0, "end": 1.0, "text": "Hello"}, {"start": 1.0, "end": 2.0, "text": "World"}]
+
+        def _write_wav(path: str, fmt: str):
+            n_samples = len(tone)
+            if fmt == "16bit":
+                raw = (tone * 32767.0).astype("<i2").tobytes()
+                audio_tag, sampwidth = 1, 2
+            elif fmt == "24bit":
+                ints = (tone * 8388607.0).astype("<i4")
+                raw = ints.view(np.uint8).reshape(-1, 4)[:, :3].tobytes()
+                audio_tag, sampwidth = 1, 3
+            elif fmt == "32int":
+                raw = (tone * 2147483647.0).astype("<i4").tobytes()
+                audio_tag, sampwidth = 1, 4
+            else:  # 32float
+                raw = tone.astype("<f4").tobytes()
+                audio_tag, sampwidth = 3, 4
+
+            data_size = len(raw)
+            byte_rate = sr * sampwidth
+            block_align = sampwidth
+            header = struct.pack(
+                "<4sI4s4sIHHIIHH4sI",
+                b"RIFF", 36 + data_size, b"WAVE", b"fmt ",
+                16, audio_tag, 1, sr, byte_rate, block_align, sampwidth * 8,
+                b"data", data_size,
+            )
+            with open(path, "wb") as f:
+                f.write(header + raw)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for fmt in ("16bit", "24bit", "32int", "32float"):
+                p = os.path.join(tmpdir, f"test_{fmt}.wav")
+                _write_wav(p, fmt)
+                res = diarize_segments(p, segments=[dict(s) for s in segs], sample_rate=sr)
+                self.assertEqual(len(res), 2)
+                self.assertEqual(res[0]["speaker"], "Speaker 1")
+                self.assertEqual(res[1]["speaker"], "Speaker 1")
+
+            # Missing audio -> Unknown Speaker
+            res_missing = diarize_segments(os.path.join(tmpdir, "nonexistent.wav"), segments=[dict(s) for s in segs])
+            self.assertEqual(res_missing[0]["speaker"], "Unknown Speaker")
+
+    def test_09_mistral_rate_limit_backoff_and_cache(self):
+        """Verify invoke_with_retry handles 429 with Retry-After and caches repeated queries."""
+        from core.rag_engine import invoke_with_retry
+
+        class FakeResp:
+            headers = {"Retry-After": "0.05"}
+
+        class Fake429(Exception):
+            response = FakeResp()
+
+        calls = {"count": 0}
+
+        def fake_chain_invoke(q):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise Fake429("Error response 429: Rate limit exceeded")
+            return f"Answer for {q}"
+
+        mock_chain = MagicMock()
+        mock_chain.invoke.side_effect = fake_chain_invoke
+
+        ans1 = invoke_with_retry(mock_chain, "What was decided?", max_retries=3, initial_delay=0.01, cache_key="test_rl_1")
+        self.assertEqual(ans1, "Answer for What was decided?")
+        self.assertEqual(calls["count"], 2)
+
+        # Second identical call hits cache without invoking chain again
+        ans2 = invoke_with_retry(mock_chain, "What was decided?", max_retries=3, initial_delay=0.01, cache_key="test_rl_1")
+        self.assertEqual(ans2, "Answer for What was decided?")
+        self.assertEqual(calls["count"], 2)

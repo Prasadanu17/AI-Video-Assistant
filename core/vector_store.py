@@ -1,10 +1,7 @@
+from __future__ import annotations
+
 import os
 import uuid
-import chromadb
-from langchain_chroma import Chroma
-from langchain_huggingface import HuggingFaceEmbeddings
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_core.documents import Document
 
 CHROMA_DIR = "vector_db"
 COLLECTION_NAME = "meetings_transcripts"
@@ -21,6 +18,7 @@ def get_embeddings():
     """Cache and return the HuggingFace embeddings model instance."""
     global _embeddings_instance
     if _embeddings_instance is None:
+        from langchain_huggingface import HuggingFaceEmbeddings
         _embeddings_instance = HuggingFaceEmbeddings(
             model_name=EMBEDDING_MODEL,
             model_kwargs={"device": "cpu"},
@@ -54,6 +52,9 @@ def build_vector_store(
         clean_session_id = f"sess_{uuid.uuid4().hex[:8]}"
 
     print(f"[VectorStore] Splitting transcript into chunks (size={chunk_size}, overlap={chunk_overlap}, session={clean_session_id})...")
+
+    from langchain_text_splitters import RecursiveCharacterTextSplitter
+    from langchain_core.documents import Document
 
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=chunk_size,
@@ -93,6 +94,7 @@ def build_vector_store(
 
         docs.append(Document(page_content=chunk, metadata=meta))
 
+    from langchain_chroma import Chroma
     embeddings = get_embeddings()
 
     # Isolate session or collection
@@ -132,6 +134,7 @@ def load_vector_store(
     persist_directory: str = CHROMA_DIR,
 ) -> Chroma:
     """Load an existing Chroma vector store collection."""
+    from langchain_chroma import Chroma
     embeddings = get_embeddings()
     return Chroma(
         collection_name=collection_name,

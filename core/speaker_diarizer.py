@@ -35,10 +35,15 @@ def extract_acoustic_fingerprint(
         # Ignore audio pieces shorter than 200ms
         return None
 
-    # Ensure float32 normalized [-1.0, 1.0]
-    audio = pcm_audio.astype(np.float32)
-    if np.max(np.abs(audio)) > 1.5:
+    # Ensure float32 normalized [-1.0, 1.0] and sanitize NaN/Inf
+    audio = np.asarray(pcm_audio, dtype=np.float32)
+    audio = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
+    peak = float(np.max(np.abs(audio))) if audio.size > 0 else 0.0
+    if peak < 1e-6:
+        return None
+    if peak > 1.5:
         audio = audio / 32768.0
+    audio = np.clip(audio, -1.0, 1.0)
 
     # Pre-emphasis filter
     pre_emphasized = np.append(audio[0], audio[1:] - 0.97 * audio[:-1])
@@ -126,11 +131,67 @@ def extract_acoustic_fingerprint(
         np.std(energy),
     ])
 
-    # L2 normalize feature fingerprint
-    norm = np.linalg.norm(feats)
-    if norm > 1e-6:
-        feats = feats / norm
+    # L2 normalize feature fingerprint and ensure finite values
+    feats = np.nan_to_num(feats, nan=0.0, posinf=0.0, neginf=0.0)
+    norm = float(np.linalg.norm(feats))
+    if not np.isfinite(norm) or norm <= 1e-6:
+        return None
+    feats = feats / norm
     return feats
+
+
+def _decode_wav_with_wave_fallback(audio_path: str, target_sr: int = 16000) -> np.ndarray:
+    """Fallback WAV decoder supporting 16-bit, 24-bit, 32-bit int PCM, and 32-bit float WAV."""
+    import wave
+
+    try:
+        import scipy.io.wavfile as wavfile
+        sr, data = wavfile.read(audio_path)
+        if data.dtype == np.int16:
+            audio_data = data.astype(np.float32) / 32768.0
+        elif data.dtype == np.int32:
+            audio_data = data.astype(np.float32) / 2147483648.0
+        elif data.dtype == np.uint8:
+            audio_data = (data.astype(np.float32) - 128.0) / 128.0
+        else:
+            audio_data = data.astype(np.float32)
+        if audio_data.ndim > 1:
+            audio_data = np.mean(audio_data, axis=1)
+        if sr != target_sr and len(audio_data) > 0:
+            import scipy.signal
+            num_samples = int(len(audio_data) * target_sr / sr)
+            audio_data = scipy.signal.resample(audio_data, num_samples)
+        return np.nan_to_num(audio_data.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    except Exception:
+        pass
+
+    with wave.open(audio_path, "rb") as wf:
+        sr = wf.getframerate()
+        n_frames = wf.getnframes()
+        raw_bytes = wf.readframes(n_frames)
+        sampwidth = wf.getsampwidth()
+        n_channels = wf.getnchannels()
+
+    if sampwidth == 2:
+        audio_data = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+    elif sampwidth == 3:
+        raw_u8 = np.frombuffer(raw_bytes, dtype=np.uint8).reshape(-1, 3)
+        b0 = raw_u8[:, 0].astype(np.int32)
+        b1 = raw_u8[:, 1].astype(np.int32) << 8
+        b2 = raw_u8[:, 2].astype(np.int8).astype(np.int32) << 16
+        audio_data = (b0 | b1 | b2).astype(np.float32) / 8388608.0
+    elif sampwidth == 4:
+        audio_data = np.frombuffer(raw_bytes, dtype=np.int32).astype(np.float32) / 2147483648.0
+    else:
+        audio_data = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+
+    if n_channels > 1:
+        audio_data = audio_data.reshape(-1, n_channels).mean(axis=1)
+    if sr != target_sr and len(audio_data) > 0:
+        import scipy.signal
+        num_samples = int(len(audio_data) * target_sr / sr)
+        audio_data = scipy.signal.resample(audio_data, num_samples)
+    return np.nan_to_num(audio_data.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
 
 
 def diarize_segments(
@@ -138,7 +199,7 @@ def diarize_segments(
     segments: List[dict],
     sample_rate: int = 16000,
     max_speakers: int = 6,
-    distance_threshold: float = 0.04,
+    distance_threshold: float = 0.035,
 ) -> List[dict]:
     """
     Cluster transcript segments into speaker turns (Speaker 1, Speaker 2...).
@@ -159,48 +220,31 @@ def diarize_segments(
     # Load audio array if file path provided
     if isinstance(audio_path_or_pcm, str):
         if not os.path.exists(audio_path_or_pcm):
-            print(f"[!] Diarization warning: Audio file '{audio_path_or_pcm}' not found. Leaving speakers as Unknown.")
+            print(f"[!] Diarization warning: Audio file '{audio_path_or_pcm}' not found. Marking speakers as Unknown Speaker.")
             for s in segments:
-                s.setdefault("speaker", "Speaker 1")
+                s.setdefault("speaker", "Unknown Speaker")
             return segments
 
         try:
-            import wave
-            with wave.open(audio_path_or_pcm, "rb") as wf:
-                sr = wf.getframerate()
-                n_frames = wf.getnframes()
-                raw_bytes = wf.readframes(n_frames)
-                sampwidth = wf.getsampwidth()
-                n_channels = wf.getnchannels()
-                if sampwidth == 2:
-                    audio_data = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-                elif sampwidth == 4:
-                    audio_data = np.frombuffer(raw_bytes, dtype=np.float32)
-                else:
-                    audio_data = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-                if n_channels > 1:
-                    audio_data = audio_data.reshape(-1, n_channels).mean(axis=1)
-                if sr != sample_rate:
-                    import scipy.signal
-                    num_samples = int(len(audio_data) * sample_rate / sr)
-                    audio_data = scipy.signal.resample(audio_data, num_samples)
+            import soundfile as sf
+            audio_data, sr = sf.read(audio_path_or_pcm, dtype="float32")
+            if audio_data.ndim > 1:
+                audio_data = np.mean(audio_data, axis=1)
+            if sr != sample_rate and len(audio_data) > 0:
+                import scipy.signal
+                num_samples = int(len(audio_data) * sample_rate / sr)
+                audio_data = scipy.signal.resample(audio_data, num_samples)
+            audio_data = np.nan_to_num(audio_data.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
         except Exception:
             try:
-                import soundfile as sf
-                audio_data, sr = sf.read(audio_path_or_pcm, dtype="float32")
-                if sr != sample_rate:
-                    import scipy.signal
-                    num_samples = int(len(audio_data) * sample_rate / sr)
-                    audio_data = scipy.signal.resample(audio_data, num_samples)
-                if audio_data.ndim > 1:
-                    audio_data = np.mean(audio_data, axis=1)
+                audio_data = _decode_wav_with_wave_fallback(audio_path_or_pcm, target_sr=sample_rate)
             except Exception as e:
-                print(f"[!] Diarization audio load warning: {e}. Defaulting to single speaker.")
+                print(f"[!] Diarization audio load warning: {e}. Marking speakers as Unknown Speaker.")
                 for s in segments:
-                    s.setdefault("speaker", "Speaker 1")
+                    s.setdefault("speaker", "Unknown Speaker")
                 return segments
     else:
-        audio_data = audio_path_or_pcm
+        audio_data = np.nan_to_num(np.asarray(audio_path_or_pcm, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
 
     total_len = len(audio_data)
 
@@ -224,9 +268,9 @@ def diarize_segments(
             fingerprints.append(fp)
 
     if not fingerprints:
-        # Default all to Speaker 1
+        # Attribution unreliable -> use Unknown Speaker rather than inventing Speaker 1
         for s in segments:
-            s["speaker"] = "Speaker 1"
+            s["speaker"] = "Unknown Speaker"
         return segments
 
     # Online / Sequential Speaker Clustering with Centroid Updating

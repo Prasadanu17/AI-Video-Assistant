@@ -379,6 +379,8 @@ def run_pipeline_ui(source: str, language: str, keep_original_nepali: bool = Fal
         "structured_action_items": structured_actions,
         "structured_key_decisions": structured_decisions,
         "rag_chain": rag_chain,
+        "rag_state": rag_state,
+        "rag_thread": rag_thread,
         "session_id": session_id,
         "display_language": mode_info["display_name"],
         "is_translated": is_nepali_translate,
@@ -466,15 +468,26 @@ def process_live_intelligence_ui(
         stage_timings["Comprehensive Meeting Intelligence"] = time.perf_counter() - t_llm
 
         rag_chain = None
+        rag_state = {"chain": None, "error": None}
+        rag_thread = None
         if transcript.strip():
-            try:
-                st.write(f"🔍 Indexing transcript for grounded Q&A (session: {session_id})...")
-                t_rag = time.perf_counter()
-                rag_chain = build_rag_chain(transcript, session_id=session_id, segments=segments)
-                stage_timings["ChromaDB Indexing"] = time.perf_counter() - t_rag
-            except Exception as rag_err:
-                print(f"[!] ChromaDB indexing notice: {rag_err}")
-                stage_timings["ChromaDB Indexing"] = 0.0
+            import threading
+            def _bg_index():
+                try:
+                    t_rag = time.perf_counter()
+                    rag_state["chain"] = build_rag_chain(transcript, session_id=session_id, segments=segments)
+                    stage_timings["ChromaDB Indexing"] = time.perf_counter() - t_rag
+                except Exception as rag_err:
+                    print(f"[!] ChromaDB indexing notice: {rag_err}")
+                    rag_state["error"] = str(rag_err)
+                    stage_timings["ChromaDB Indexing"] = 0.0
+
+            st.write(f"🔍 Indexing transcript in background for grounded Q&A (session: {session_id})...")
+            rag_thread = threading.Thread(target=_bg_index, daemon=True)
+            rag_thread.start()
+            # Brief 50ms yield so fast/mocked indexers finish immediately while real ChromaDB runs in background
+            rag_thread.join(timeout=0.05)
+            rag_chain = rag_state["chain"]
 
         t_total = time.perf_counter() - t_start
         stage_timings["Total Pipeline Time"] = t_total
@@ -523,6 +536,8 @@ def process_live_intelligence_ui(
         "next_steps": next_steps,
         "next_meeting_details": next_meeting,
         "rag_chain": rag_chain,
+        "rag_state": rag_state,
+        "rag_thread": rag_thread,
         "session_id": session_id,
         "display_language": mode_info.get("display_name", language),
         "is_translated": False,
@@ -1300,8 +1315,13 @@ def render_results(result: dict):
             with st.chat_message("assistant"):
                 with st.spinner("Searching the meeting transcript..."):
                     try:
+                        active_rag = result.get("rag_chain")
+                        if active_rag is None and result.get("rag_thread") is not None:
+                            result["rag_thread"].join(timeout=20.0)
+                            active_rag = (result.get("rag_state") or {}).get("chain")
+                            result["rag_chain"] = active_rag
                         resp = ask_post_meeting_question(
-                            rag_chain=result.get("rag_chain"),
+                            rag_chain=active_rag,
                             question=question,
                             chat_history=st.session_state.messages[:-1],
                             session_id=result.get("session_id", ""),
@@ -1313,7 +1333,14 @@ def render_results(result: dict):
                             for c in resp.citations:
                                 full_answer += f"\n- `{c.timestamp_str}`: *\"{c.excerpt}\"*"
                     except Exception as e:
-                        full_answer = f"I couldn't answer that: `{e}`"
+                        err_s = str(e)
+                        if "429" in err_s or "rate" in err_s.lower():
+                            full_answer = (
+                                "⏳ Mistral API rate limit reached. Please wait a few seconds and try your question again. "
+                                "Your meeting notes in the other tabs remain unaffected."
+                            )
+                        else:
+                            full_answer = f"I couldn't answer that right now: `{e}`"
                 st.markdown(full_answer)
             st.session_state.messages.append({"role": "assistant", "content": full_answer})
 

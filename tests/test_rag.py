@@ -133,9 +133,9 @@ def run_rag_tests():
         chunk_indices = [d.metadata.get("chunk_index", -1) for d in docs]
         print(f"Retrieved {len(docs)} chunk(s): {chunk_indices}")
 
-        # 2. Invoke RAG
-        time.sleep(1.0)  # Rate limit cooldown
-        answer = rag_chain.invoke(q).strip()
+        # 2. Invoke RAG via rate-limit-aware coordinator
+        from core.rag_engine import invoke_with_retry
+        answer = invoke_with_retry(rag_chain, q).strip()
         print(f"Answer: {answer[:250]}..." if len(answer) > 250 else f"Answer: {answer}")
 
         # 3. Verify correctness

@@ -24,11 +24,6 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple
 
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
-from langchain_core.output_parsers import StrOutputParser
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.runnables import RunnableLambda, RunnablePassthrough
-
 from core.rag_engine import get_llm, invoke_with_retry, FALLBACK_PHRASE
 from core.vector_store import SENTINEL_NO_MATCH_SESSION
 
@@ -285,6 +280,7 @@ def ask_live_meeting_question(
         context=context_str,
     )
 
+    from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
     messages = [SystemMessage(content=system_content)]
 
     if chat_history:
@@ -441,6 +437,7 @@ def ask_post_meeting_question(
                 is_live=False,
             )
 
+    from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
     messages = [
         SystemMessage(content=POST_MEETING_QA_SYSTEM_PROMPT.format(context=context_str)),
     ]

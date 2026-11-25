@@ -1,9 +1,8 @@
 import os
+import random
+import threading
 import time
-from langchain_mistralai import ChatMistralAI
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.output_parsers import StrOutputParser
-from langchain_core.runnables import RunnablePassthrough, RunnableLambda
+from collections import OrderedDict
 
 from core.vector_store import (
     build_vector_store,
@@ -12,6 +11,19 @@ from core.vector_store import (
     DEFAULT_K,
     COLLECTION_NAME,
 )
+
+# Rate-limit-aware request scheduler & response cache for Mistral API
+_MISTRAL_SEMAPHORE = threading.Semaphore(2)
+_PACE_LOCK = threading.Lock()
+_LAST_REQUEST_TS = 0.0
+_MIN_REQUEST_INTERVAL = float(os.getenv("MISTRAL_MIN_INTERVAL_SEC", "0.8"))
+
+_CACHE_LOCK = threading.Lock()
+_RESPONSE_CACHE: OrderedDict = OrderedDict()
+_MAX_CACHE_SIZE = 128
+_CACHE_TTL_SEC = 600.0
+_IN_FLIGHT_EVENTS: dict = {}
+_IN_FLIGHT_RESULTS: dict = {}
 
 FALLBACK_PHRASE = "I could not find this information in the transcript."
 
@@ -32,6 +44,7 @@ Transcript context:
 
 
 def get_llm():
+    from langchain_mistralai import ChatMistralAI
     api_key = os.getenv("MISTRAL_API_KEY")
     if not api_key:
         raise ValueError(
@@ -49,26 +62,109 @@ def get_llm():
     )
 
 
-def invoke_with_retry(chain, inputs, max_retries: int = 5, initial_delay: float = 2.0):
+def _extract_retry_after(exc: Exception) -> float:
+    """Parse Retry-After header (seconds) from httpx/Mistral error if present."""
+    resp = getattr(exc, "response", None)
+    if resp is None and getattr(exc, "__cause__", None) is not None:
+        resp = getattr(exc.__cause__, "response", None)
+    if resp is not None and hasattr(resp, "headers"):
+        ra = resp.headers.get("Retry-After") or resp.headers.get("retry-after")
+        if ra:
+            try:
+                return max(0.0, float(ra))
+            except ValueError:
+                pass
+    return 0.0
+
+
+def invoke_with_retry(
+    chain,
+    inputs,
+    max_retries: int = 5,
+    initial_delay: float = 2.0,
+    cache_key: str = None,
+):
     """
-    Invoke a chain with exponential backoff on HTTP 429 (Rate Limit Exceeded).
+    Invoke a chain with rate-limit-aware pacing, controlled concurrency,
+    Retry-After header handling, exponential backoff with jitter,
+    in-flight duplicate request deduplication, and bounded response caching.
     """
+    # 1. Check response cache if cache_key is provided
+    if cache_key:
+        with _CACHE_LOCK:
+            cached = _RESPONSE_CACHE.get(cache_key)
+            if cached is not None:
+                val, ts = cached
+                if (time.monotonic() - ts) <= _CACHE_TTL_SEC:
+                    _RESPONSE_CACHE.move_to_end(cache_key)
+                    return val
+                _RESPONSE_CACHE.pop(cache_key, None)
+
+            # Duplicate in-flight request prevention
+            if cache_key in _IN_FLIGHT_EVENTS:
+                evt = _IN_FLIGHT_EVENTS[cache_key]
+            else:
+                evt = None
+                _IN_FLIGHT_EVENTS[cache_key] = threading.Event()
+        if evt is not None:
+            evt.wait(timeout=60.0)
+            with _CACHE_LOCK:
+                if cache_key in _IN_FLIGHT_RESULTS:
+                    res_or_err = _IN_FLIGHT_RESULTS[cache_key]
+                    if isinstance(res_or_err, Exception):
+                        raise res_or_err
+                    return res_or_err
+
     delay = initial_delay
-    for attempt in range(max_retries):
-        try:
-            return chain.invoke(inputs)
-        except Exception as e:
-            err_str = str(e)
-            if "429" in err_str or "Rate limit exceeded" in err_str or "rate_limited" in err_str:
-                if attempt < max_retries - 1:
+    global _LAST_REQUEST_TS
+    try:
+        for attempt in range(max_retries):
+            try:
+                with _MISTRAL_SEMAPHORE:
+                    with _PACE_LOCK:
+                        now = time.monotonic()
+                        wait_s = _MIN_REQUEST_INTERVAL - (now - _LAST_REQUEST_TS)
+                        if wait_s > 0:
+                            time.sleep(wait_s)
+                        _LAST_REQUEST_TS = time.monotonic()
+                    result = chain.invoke(inputs)
+
+                if cache_key:
+                    with _CACHE_LOCK:
+                        _RESPONSE_CACHE[cache_key] = (result, time.monotonic())
+                        if len(_RESPONSE_CACHE) > _MAX_CACHE_SIZE:
+                            _RESPONSE_CACHE.popitem(last=False)
+                        _IN_FLIGHT_RESULTS[cache_key] = result
+                return result
+            except Exception as e:
+                err_str = str(e)
+                is_rate_limit = (
+                    "429" in err_str
+                    or "Rate limit exceeded" in err_str
+                    or "rate_limited" in err_str
+                    or "503" in err_str
+                )
+                if is_rate_limit and attempt < max_retries - 1:
+                    retry_after = _extract_retry_after(e)
+                    jittered = delay * random.uniform(0.75, 1.35)
+                    sleep_sec = min(30.0, max(retry_after, jittered))
                     print(
-                        f"[!] Mistral rate limit (429) hit. Pausing for {delay:.1f}s before retry "
+                        f"[!] Mistral rate limit/transient error. Pausing for {sleep_sec:.1f}s before retry "
                         f"(attempt {attempt + 1}/{max_retries})..."
                     )
-                    time.sleep(delay)
-                    delay *= 2
+                    time.sleep(sleep_sec)
+                    delay = min(30.0, delay * 2.0)
                     continue
-            raise
+                if cache_key:
+                    with _CACHE_LOCK:
+                        _IN_FLIGHT_RESULTS[cache_key] = e
+                raise
+    finally:
+        if cache_key:
+            with _CACHE_LOCK:
+                ev = _IN_FLIGHT_EVENTS.pop(cache_key, None)
+                if ev is not None:
+                    ev.set()
 
 
 def format_docs(docs: list) -> str:
@@ -89,6 +185,10 @@ def format_docs(docs: list) -> str:
 
 def create_rag_runnable(retriever, llm=None):
     """Assemble the LCEL RAG chain from retriever and LLM."""
+    from langchain_core.prompts import ChatPromptTemplate
+    from langchain_core.output_parsers import StrOutputParser
+    from langchain_core.runnables import RunnablePassthrough, RunnableLambda
+
     if llm is None:
         llm = get_llm()
 
@@ -198,7 +298,9 @@ def ask_question(rag_chain, question: str, retriever=None, verbose: bool = False
             preview = d.page_content.replace("\n", " ")[:120]
             print(f"  - Chunk #{idx}: {preview}...")
 
-    answer = invoke_with_retry(rag_chain, question)
+    sess = getattr(rag_chain, "session_id", "")
+    c_key = f"rag:{sess}:{question.strip()}" if sess and isinstance(question, str) else None
+    answer = invoke_with_retry(rag_chain, question, cache_key=c_key)
     print(f"\nAnswer:\n{answer}\n")
     return answer
 

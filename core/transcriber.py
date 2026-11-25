@@ -24,8 +24,6 @@ def print(*args, **kwargs):
         _builtin_print(*_safe_args, **kwargs)
 import threading
 import requests
-from pydub import AudioSegment
-import whisper
 import numpy as np
 
 # Sarvam's sync STT-translate API rejects audio longer than 30s.
@@ -403,6 +401,7 @@ def load_openai_whisper_model(model_name: str = None):
     target_model = model_name or get_active_model_name()
     with _model_lock:
         if target_model not in _openai_model_registry:
+            import whisper
             print(f"Loading fallback OpenAI Whisper model: {target_model} ...")
             _openai_model_registry[target_model] = whisper.load_model(target_model)
             print(f"OpenAI Whisper model '{target_model}' loaded.")
@@ -484,6 +483,10 @@ def transcribe_chunk_whisper(
     if type(model).__name__ == "WhisperModel":
         env_beam = os.getenv("WHISPER_BEAM_SIZE")
         transcribe_kwargs["beam_size"] = int(env_beam) if env_beam else mode_spec.get("beam_size", 1)
+        transcribe_kwargs["best_of"] = 1
+        transcribe_kwargs["temperature"] = [0.0, 0.2]
+        transcribe_kwargs["repetition_penalty"] = 1.15
+        transcribe_kwargs["no_repeat_ngram_size"] = 3
         transcribe_kwargs["condition_on_previous_text"] = False
         use_vad = os.getenv("WHISPER_VAD_FILTER", "true").strip().lower() in ("1", "true", "yes")
         if use_vad:
@@ -561,13 +564,16 @@ def transcribe_chunk_whisper(
                 or lang_analysis["is_code_switched"]
                 or resolved_task == "translate"
             )
+            auto_dual = (resolved_lang is None and task in (None, "auto"))
 
-            if needs_translation and text and resolved_task != "transcribe":
-                # Translate chunk into English
+            if needs_translation and text and (resolved_task != "transcribe" or auto_dual):
+                # Translate chunk into English (reuse detected_code to avoid re-detecting language)
                 tr_kwargs = dict(transcribe_kwargs)
                 tr_kwargs["task"] = "translate"
                 if resolved_lang:
                     tr_kwargs["language"] = resolved_lang
+                elif detected_code and detected_code in ("hi", "ne", "ur", "bn", "mr", "pa", "ta", "te"):
+                    tr_kwargs["language"] = detected_code
                 try:
                     raw_tr = model.transcribe(chunk_path, **tr_kwargs)
                     if isinstance(raw_tr, tuple) and len(raw_tr) == 2:
@@ -677,6 +683,7 @@ def transcribe_chunk_sarvam(chunk_path: str) -> str:
     if not SARVAM_API_KEY:
         raise RuntimeError("SARVAM_API_KEY is not set in environment / .env")
 
+    from pydub import AudioSegment
     audio = AudioSegment.from_wav(chunk_path)
     piece_ms = SARVAM_PIECE_SECONDS * 1000
 
@@ -730,7 +737,7 @@ def transcribe_chunk(
     return transcribe_chunk_whisper(
         chunk_path,
         language=cfg["whisper_code"],
-        task=cfg["task"],
+        task=task if task is not None else ("auto" if cfg["whisper_code"] is None else cfg["task"]),
         return_segments=return_segments,
         initial_prompt=initial_prompt,
         processing_mode=processing_mode,
