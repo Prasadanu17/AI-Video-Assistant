@@ -1337,10 +1337,16 @@ def render_results(result: dict):
                         if "429" in err_s or "rate" in err_s.lower():
                             full_answer = (
                                 "⏳ Mistral API rate limit reached. Please wait a few seconds and try your question again. "
-                                "Your meeting notes in the other tabs remain unaffected."
+                                "Your meeting notes in the other tabs remain completely safe and unaffected."
+                            )
+                        elif "402" in err_s or "budget" in err_s.lower() or "subscription" in err_s.lower():
+                            full_answer = (
+                                "💳 Mistral AI API quota/budget limit reached for the configured API key. "
+                                "Please check your Mistral API account or update MISTRAL_API_KEY in .env. "
+                                "All generated meeting notes, transcripts, and export files remain fully accessible."
                             )
                         else:
-                            full_answer = f"I couldn't answer that right now: `{e}`"
+                            full_answer = f"I couldn't answer that right now: `{e}`. Your meeting notes in the other tabs remain unaffected."
                 st.markdown(full_answer)
             st.session_state.messages.append({"role": "assistant", "content": full_answer})
 

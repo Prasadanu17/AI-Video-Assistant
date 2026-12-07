@@ -19,11 +19,19 @@ def get_embeddings():
     global _embeddings_instance
     if _embeddings_instance is None:
         from langchain_huggingface import HuggingFaceEmbeddings
-        _embeddings_instance = HuggingFaceEmbeddings(
-            model_name=EMBEDDING_MODEL,
-            model_kwargs={"device": "cpu"},
-            encode_kwargs={"normalize_embeddings": True},
-        )
+        try:
+            # Try offline cached model first to avoid network latency and offline timeouts
+            _embeddings_instance = HuggingFaceEmbeddings(
+                model_name=EMBEDDING_MODEL,
+                model_kwargs={"device": "cpu", "local_files_only": True},
+                encode_kwargs={"normalize_embeddings": True},
+            )
+        except Exception:
+            _embeddings_instance = HuggingFaceEmbeddings(
+                model_name=EMBEDDING_MODEL,
+                model_kwargs={"device": "cpu"},
+                encode_kwargs={"normalize_embeddings": True},
+            )
     return _embeddings_instance
 
 

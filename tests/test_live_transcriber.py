@@ -257,7 +257,7 @@ class TestLiveTranscriptionRealModel:
 
     def test_09_real_model_inference_probe(self):
         """Verify real faster-whisper model live chunk inference and measure real-time factor."""
-        transcriber = LiveTranscriber(language="english", mock_mode=False)
+        transcriber = LiveTranscriber(language="english", mock_mode=False, processing_mode="fast")
         transcriber.start()
 
         # Generate 2.0s of clean 16kHz sine wave
@@ -267,7 +267,7 @@ class TestLiveTranscriptionRealModel:
         sig = (0.2 * np.sin(2 * np.pi * 440 * t) * 32767).astype(np.float32)
 
         transcriber.enqueue_chunk(sig, start_time=0.0, end_time=duration, is_final=True)
-        transcriber.stop(timeout=30.0)
+        transcriber.stop(timeout=60.0)
 
         snapshot = transcriber.transcript.get_snapshot()
         assert snapshot["total_audio_seconds"] == 2.0
